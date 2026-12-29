@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import { classOf, evalCards, parseCards } from '../src/engine/cards.ts'
 import { formatRange, parseRange } from '../src/engine/range.ts'
 import { Solver } from '../src/engine/solver.ts'
-import type { Spec } from '../src/engine/game.ts'
+import { Game, type Spec } from '../src/engine/game.ts'
+import { totals } from '../src/engine/totals.ts'
 import type { TreeConfig } from '../src/engine/tree.ts'
 
 const sizes = (bet: number[], raise: number[] = []) => ({ bet, raise })
@@ -114,5 +115,34 @@ test('flop: cartas isomorfas dão a mesma estratégia com naipes trocados', asyn
     near(a.ev[0][h], b.ev[0][k], 1e-4, 'EV')
     near(a.equity[0][h], b.equity[0][k], 1e-5, 'equity')
     near(a.freq[h], b.freq[k], 1e-4, 'frequência')
+  }
+})
+
+test('amostra de turns e rivers fica perto da solução completa', async () => {
+  const spec: Spec = {
+    board: parseCards('Kc8d5h'), ranges: [parseRange('77,A8s,KTs,T9s,76s'), parseRange('AA,99,AQs,AKo,T9s')],
+    pot: 10, stack: 15, tree: tree({ turn: sizes([75]), river: sizes([75]) }),
+  }
+  const [full, some] = await Promise.all([undefined, { turns: 10, rivers: 10, seed: 1 }].map(async (sample) => {
+    const s = new Solver({ ...spec, sample }, 1)
+    for (let i = 0; i < 25; i++) await s.step()
+    return totals(await s.view([]), 0, s.game.hands[0].same.keys(), s.nodeAt([]).actions.length)
+  }))
+  near(some.equity, full.equity, 0.03, 'equity')
+  near(some.ev, full.ev, 0.4, 'EV')
+  near(some.freq[0], full.freq[0], 0.15, 'check')
+})
+
+test('amostra de uma mão jogada sempre inclui o turn e o river dela', () => {
+  const board = parseCards('Kc8d5h')
+  const all = [parseRange('22+,A2+,K9+'), parseRange('55+,AJ+')] as Spec['ranges']
+  const full = new Game({ board, ranges: all, pot: 10, stack: 15, tree: tree() })
+  for (const [turn, river] of ['2c7s', 'Ah3d', 'KdKh', '9s8c'].map((t) => parseCards(t))) {
+    const game = new Game({ ...full.spec, sample: { turns: 8, rivers: 6, seed: 3, must: [turn, river] } })
+    const cards = (b: number[]) => game.deals(b, game.rootGroup).map((d) => d.card)
+    assert.ok(cards(board).includes(turn) && cards([...board, turn]).includes(river))
+    assert.equal(new Set(cards(board)).size, 8)
+    assert.equal(new Set(cards([...board, turn])).size, 6)
+    assert.equal(game.hands[0].n, full.hands[0].n, 'todos os combos ficam')
   }
 })

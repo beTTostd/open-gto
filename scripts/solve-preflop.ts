@@ -1,14 +1,19 @@
 // Solves one preflop depth with external-sampling MCCFR and writes public/preflop/<depth>.bin.
-// Usage: node scripts/solve-preflop.ts <depth> [train seconds] [evaluation seconds]
+// Usage: node scripts/solve-preflop.ts <depth> [rounds] [train seconds] [evaluation seconds]
+// Each round solves preflop, then solves the biggest two-player pots after the flop with the ranges that
+// preflop play sends there, and prices those pots anew for the next round. The prices are kept in
+// scripts/edges/<depth>.json: running again starts from them, and 0 rounds only redoes the final solve.
 // Each traversal deals the other seven hands and a board, then updates all 169 hands at once.
 // Half of them start at the root. The other half start at a random spot worth shipping, with hands dealt
 // from the ranges that get there: play from the root alone visits rare spots too seldom to be right.
 import { once } from 'node:events'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { classCombos, classOf, evalMasks } from '../src/engine/cards.ts'
-import { type PreNode, MIN_REACH, SEAT_COUNT, buildPreflop, encodeSolution, postflopOrder } from '../src/engine/preflop.ts'
+import { FLOPS } from '../src/engine/flops.ts'
+import { type PreNode, MIN_REACH, SEATS, SEAT_COUNT, buildPreflop, encodeSolution, postflopOrder } from '../src/engine/preflop.ts'
+import { type Delta, type Pot, edges, measure, sampleError } from './realize.ts'
 
 const EPOCHS = 30
 /**
@@ -21,8 +26,16 @@ const tremble = (epoch: number) => 0.002 + 0.1 * (1 - epoch / EPOCHS) ** 2
 const MIN_PLAN = 1e-4
 /** Epochs before play is settled enough to deal hands from its ranges. */
 const WARMUP = 5
+/** How many pots are solved after the flop in each round, and on how many flops. */
+const POTS = 24
+const FLOPS_PER_ROUND = 12
+/** Rounds averaged into a price. Older ones were measured with ranges that play has since left. */
+const MEMORY = 4
+/** Pots solved again on a dense sample, by kind: opened only, reraised. One round of it serves the rest. */
+const DENSE_POTS = [4, 2]
+const DENSE_ROUND = 1
 
-type Shared = { regret: SharedArrayBuffer; strat: SharedArrayBuffer; ev: SharedArrayBuffer; seen: SharedArrayBuffer }
+type Shared = Record<'regret' | 'strat' | 'ev' | 'seen' | 'edge', SharedArrayBuffer>
 const layout = (nodes: PreNode[]) => {
   const off = new Int32Array(nodes.length)
   let size = 0
@@ -48,30 +61,13 @@ if (!isMainThread) {
   const strat = new Float32Array(shared.strat)
   const evSum = new Float32Array(shared.ev)
   const seen = new Float32Array(shared.seen)
-  const raw = readFileSync(new URL('./equity169.bin', import.meta.url))
+  const raw = readFileSync(new URL('../public/equity169.bin', import.meta.url))
   const equity = Float32Array.from(new Uint16Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)), (v) => v / 65535)
-  const realization = JSON.parse(readFileSync(new URL('./realization.json', import.meta.url), 'utf8')) as
-    Record<'single' | 'reraised' | 'late', { sprs: number[]; table: number[][][] }>
-
-  // Pot-share edge per hand: a hand gains its own edge minus the opponent's. See scripts/calibrate.ts.
-  const edges = new Map<string, Float32Array>()
-  const edge = (node: PreNode, spr: number, inPosition: boolean) => {
-    const kind = node.raises > 1 ? 'reraised' : node.live.every((s) => s >= 5) ? 'late' : 'single' // Seats 5 to 7: BTN, SB, BB.
-    const key = `${kind}${spr.toFixed(2)}${inPosition}`
-    let e = edges.get(key)
-    if (!e) {
-      const { sprs, table } = realization[kind]
-      const at = (i: number) => table[i][inPosition ? 1 : 0]
-      if (spr <= sprs[0]) e = Float32Array.from(at(0), (v) => (v * spr) / sprs[0])
-      else {
-        const s = Math.min(spr, sprs.at(-1)!)
-        const i = Math.min(sprs.findLastIndex((x) => x <= s), sprs.length - 2)
-        const w = Math.log(s / sprs[i]) / Math.log(sprs[i + 1] / sprs[i])
-        e = Float32Array.from(at(i), (v, c) => v * (1 - w) + at(i + 1)[c] * w)
-      }
-      edges.set(key, e)
-    }
-    return e
+  /** Pot share each hand wins beyond its equity; it gains its own edge minus the opponent's. */
+  const edgeOf = new Float32Array(shared.edge)
+  const edge = (node: PreNode, inPosition: boolean) => {
+    const at = (node.id * 2 + (inPosition ? 1 : 0)) * 169
+    return edgeOf.subarray(at, at + 169)
   }
 
   const combos: [number, number][][] = Array.from({ length: 169 }, () => [])
@@ -191,8 +187,8 @@ if (!isMainThread) {
       for (let h = 0; h < 169; h++) out[h] = equity[h * 169 + vc]
       if (behind > 0) {
         const ip = postflopOrder(hero) > postflopOrder(v)
-        const mine = edge(node, behind / pot, ip)
-        const theirs = edge(node, behind / pot, !ip)[vc]
+        const mine = edge(node, ip)
+        const theirs = edge(node, !ip)[vc]
         for (let h = 0; h < 169; h++) out[h] = Math.max(0, out[h] + mine[h] - theirs)
       }
     } else {
@@ -204,11 +200,11 @@ if (!isMainThread) {
       for (const s of live) {
         if (s === hero) continue
         if (seatRank[s] > best) { best = seatRank[s]; ties = 1 } else if (seatRank[s] === best) ties++
-        if (behind > 0) theirs += edge(node, behind / pot, s === last)[seatClass[s]] / (live.length - 1)
+        if (behind > 0) theirs += edge(node, s === last)[seatClass[s]] / (live.length - 1)
       }
       for (let h = 0; h < 169; h++) out[h] = rank[h] > best ? 1 : rank[h] === best ? 1 / (ties + 1) : 0
       if (behind > 0) {
-        const mine = edge(node, behind / pot, hero === last)
+        const mine = edge(node, hero === last)
         for (let h = 0; h < 169; h++) out[h] += mine[h] - theirs
       }
     }
@@ -292,15 +288,17 @@ if (!isMainThread) {
   })
 } else {
   const depth = Number(process.argv[2])
-  const trainMs = Number(process.argv[3] ?? 25) * 1000
-  const evalMs = Number(process.argv[4] ?? 10) * 1000
+  const rounds = Number(process.argv[3] ?? 4)
+  const trainMs = Number(process.argv[4] ?? 60) * 1000
+  const evalMs = Number(process.argv[5] ?? 40) * 1000
   const { nodes } = buildPreflop(depth)
   const { off, size } = layout(nodes)
   const buffer = (count: number) => new SharedArrayBuffer(count * 4)
   const shared: Shared = {
     regret: buffer(size), strat: buffer(size), ev: buffer(size), seen: buffer(nodes.length * 169),
+    edge: buffer(nodes.length * 338),
   }
-  const workers = Array.from({ length: Math.max(1, availableParallelism() - 3) }, () =>
+  const workers = Array.from({ length: Math.max(1, availableParallelism() - 6) }, () =>
     new Worker(new URL(import.meta.url), { workerData: { depth, shared }, argv: [] }))
   const run = async (ms: number, epoch: number | null, starts: number[]) => (await Promise.all(workers.map(async (w) => {
     w.postMessage({ ms, epoch, starts })
@@ -309,13 +307,14 @@ if (!isMainThread) {
 
   const regret = new Float32Array(shared.regret)
   const strat = new Float32Array(shared.strat)
-  /** How often play gets to each decision, treating the seats' hands as independent. */
-  const reaches = () => {
+  /** How often play gets to each node, treating the seats' hands as independent. */
+  const reaches = (onEnd?: (n: PreNode, ranges: Float32Array[], reach: number) => void) => {
     const reach = new Float64Array(nodes.length)
     const visit = (n: PreNode, ranges: Float32Array[]) => {
-      if (n.seat < 0) return
-      reach[n.id] = ranges.reduce((p, x) => p * x.reduce((s, f, h) => s + (f * classCombos(h)) / 1326, 0), 1)
-      if (reach[n.id] < MIN_REACH) return
+      const chance = ranges.reduce((p, x) => p * x.reduce((s, f, h) => s + (f * classCombos(h)) / 1326, 0), 1)
+      if (n.seat < 0) return onEnd?.(n, ranges, chance)
+      reach[n.id] = chance
+      if (chance < MIN_REACH) return
       n.children.forEach((child, a) =>
         visit(child, ranges.map((x, s) => (s === n.seat ? x.map((f, h) => f * share(n, off[n.id], strat, a, h)) : x))))
     }
@@ -323,16 +322,112 @@ if (!isMainThread) {
     return reach
   }
   const worth = (reach: Float64Array) => nodes.filter((n) => reach[n.id] >= MIN_REACH).map((n) => n.id)
+  const raiseShare = (n: PreNode) => {
+    let sum = 0
+    n.actions.forEach((x, a) => {
+      if (x.type === 'raise' || x.type === 'allin') for (let h = 0; h < 169; h++) sum += (share(n, off[n.id], strat, a, h) * classCombos(h)) / 1326
+    })
+    return (sum * 100).toFixed(1)
+  }
   let traversals = 0
-  for (let e = 1; e <= EPOCHS; e++) {
-    traversals += await run(trainMs / EPOCHS, e, e > WARMUP ? worth(reaches()) : [])
-    // DCFR-style fading: early regret and early play count for little, so the average tracks converged play.
-    const keep = e / (e + 1)
-    for (let i = 0; i < size; i++) {
-      regret[i] *= regret[i] > 0 ? keep ** 1.5 : 0.5
-      strat[i] *= keep ** 4
+  const train = async (ms: number) => {
+    regret.fill(0)
+    strat.fill(0)
+    for (let e = 1; e <= EPOCHS; e++) {
+      traversals += await run(ms / EPOCHS, e, e > WARMUP ? worth(reaches()) : [])
+      // DCFR-style fading: early regret and early play count for little, so the average tracks converged play.
+      const keep = e / (e + 1)
+      for (let i = 0; i < size; i++) {
+        regret[i] *= regret[i] > 0 ? keep ** 1.5 : 0.5
+        strat[i] *= keep ** 4
+      }
     }
   }
+  const opens = () => {
+    const out: string[] = []
+    for (let n = nodes[0]; n.seat >= 0 && n.seat < 7; n = n.children[0]) out.push(raiseShare(n))
+    return out.join(' ')
+  }
+
+  // Prices of the pots that see a flop. Pots nobody measured borrow the average of measured ones like them.
+  type Price = { weight: number; edge: number[][] }
+  const file = new URL(`./edges/${depth}.json`, import.meta.url)
+  const prices = new Map<number, Price>(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [])
+  const seesFlop = (n: PreNode) => n.seat < 0 && n.live.length > 1 && n.put[n.live[0]] < depth
+  /** Raises so far and whether the last one came from the player in position: opening and calling an open pay very differently. */
+  const kind = (n: PreNode) => {
+    let raiser = -1
+    for (let x = n; x.parent && raiser < 0; x = x.parent) {
+      const { type } = x.parent.actions[x.parent.children.indexOf(x)]
+      if (type === 'raise' || type === 'allin') raiser = x.parent.seat
+    }
+    return `${Math.min(n.raises, 2)} ${n.live.every((s) => postflopOrder(s) <= postflopOrder(raiser))}`
+  }
+  const setPrices = () => {
+    const edge = new Float32Array(shared.edge)
+    const typical = new Map<string, number[][]>()
+    for (const n of nodes) if (seesFlop(n)) {
+      const k = kind(n)
+      if (!typical.has(k)) {
+        const same = [...prices].filter(([id]) => kind(nodes[id]) === k)
+        const like = same.length ? same : [...prices]
+        const total = like.reduce((s, [, p]) => s + p.weight, 0)
+        typical.set(k, [0, 1].map((p) => Array.from({ length: 169 }, (_, h) =>
+          like.reduce((s, [, x]) => s + (x.weight / total) * x.edge[p][h], 0))))
+      }
+      // The pot is split among more equities with more players in, and what a hand wins beyond its own shrinks with it.
+      const e = (prices.get(n.id)?.edge ?? typical.get(k)!).map((x) => x.map((v) => (v * 2) / n.live.length))
+      edge.set(e[0], n.id * 338)
+      edge.set(e[1], n.id * 338 + 169)
+    }
+  }
+  setPrices()
+
+  type Found = Pot & { id: number; weight: number }
+  const measured = new Map<number, { round: number; deltas: Delta[] }[]>()
+  const warm = prices.size > 0
+  const fix: (number[][] | undefined)[] = [undefined, undefined]
+  for (let round = 0; round < rounds; round++) {
+    const t = performance.now()
+    await train(trainMs / 2)
+    const found: Found[] = []
+    reaches((n, ranges, reach) => {
+      if (!seesFlop(n) || n.live.length > 2 || reach <= 0) return
+      const [oop, ip] = n.live.toSorted((a, b) => postflopOrder(a) - postflopOrder(b))
+      found.push({ id: n.id, weight: reach * n.pot, ranges: [ranges[oop], ranges[ip]], spr: (depth - n.put[oop]) / n.pot })
+    })
+    const pots = found.sort((a, b) => b.weight - a.weight).slice(0, POTS)
+    const covered = pots.reduce((s, p) => s + p.weight, 0) / found.reduce((s, p) => s + p.weight, 0)
+    const boards = Array.from({ length: FLOPS_PER_ROUND }, (_, i) => FLOPS[(round * FLOPS_PER_ROUND + i) % FLOPS.length])
+    const deltas = await measure(pots, boards)
+    const reraised = (id: number) => (nodes[id].raises > 1 ? 1 : 0)
+    if (round === Math.min(DENSE_ROUND, rounds - 1)) for (const kind of [0, 1]) {
+      const picks = pots.flatMap((p, i) => (reraised(p.id) === kind ? [i] : [])).slice(0, DENSE_POTS[kind])
+      if (!picks.length) continue // Short stacks see no flop after a reraise.
+      const dense = await measure(picks.map((i) => pots[i]), boards, true)
+      const errors = picks.map((i, k) => sampleError(deltas[i], dense[k]))
+      fix[kind] = [0, 1].map((p) => errors[0][p].map((_, c) => errors.reduce((s, e) => s + e[p][c], 0) / errors.length))
+    }
+    // Pots that only mattered to raw-equity play or to an older run borrow from the ones like them instead.
+    if (round === 1) for (const id of prices.keys()) if (!pots.some((p) => p.id === id)) prices.delete(id)
+    let moved = 0
+    pots.forEach(({ id, weight, ranges }, i) => {
+      // From scratch the first round plays by raw equity, so its ranges say little once a second one exists.
+      const kept = [...(measured.get(id) ?? []).filter((m) => m.round > (warm ? -1 : 0) && m.round > round - MEMORY), { round, deltas: deltas[i] }]
+      measured.set(id, kept)
+      const edge = edges(kept.flatMap((m) => m.deltas), ranges, fix[reraised(id)]).map((e) => e.map((x) => +x.toFixed(4)))
+      const old = prices.get(id)?.edge
+      if (old) moved += weight * edge.flat().reduce((s, x, k) => s + (Math.abs(x - old[k < 169 ? 0 : 1][k % 169]) * classCombos(k % 169)) / 2652, 0)
+      prices.set(id, { weight, edge })
+    })
+    setPrices()
+    mkdirSync(new URL('./edges/', import.meta.url), { recursive: true })
+    writeFileSync(file, JSON.stringify([...prices]))
+    const bb = nodes.find((n) => n.seat === 7 && n.raises === 1 && n.live.length === 2 && n.put[5] > 0 && n.put[5] < depth)!
+    console.log(`round ${round + 1}: ${((performance.now() - t) / 1000).toFixed(0)} s, open % ${opens()}, ${SEATS[bb.seat]} folds to BTN ${(100 * Array.from({ length: 169 }, (_, h) => (share(bb, off[bb.id], strat, 0, h) * classCombos(h)) / 1326).reduce((a, b) => a + b)).toFixed(1)}%, pots cover ${(100 * covered).toFixed(0)}%, prices moved ${(moved / pots.reduce((s, p) => s + p.weight, 0)).toFixed(3)} of the pot`)
+  }
+  await train(trainMs)
+
   // Drop sub-2% noise left over from early iterations before measuring values.
   for (const n of nodes) if (n.seat >= 0) for (let h = 0; h < 169; h++) {
     const at = (a: number) => off[n.id] + a * 169 + h
@@ -353,16 +448,7 @@ if (!isMainThread) {
       // Values are relative to folding now, so fold is always 0.
       ev[i] = seen[n.id * 169 + h] ? ev[i] / seen[n.id * 169 + h] + n.put[n.seat] : 0
     }
-  const file = encodeSolution(nodes, off, strat, ev, reach)
-  writeFileSync(new URL(`../public/preflop/${depth}.bin`, import.meta.url), file)
-  const raiseShare = (n: PreNode) => {
-    let share = 0
-    n.actions.forEach((x, a) => {
-      if (x.type === 'raise' || x.type === 'allin') for (let h = 0; h < 169; h++) share += (strat[off[n.id] + a * 169 + h] * classCombos(h)) / 1326
-    })
-    return (share * 100).toFixed(1)
-  }
-  const opens: string[] = []
-  for (let n = nodes[0]; n.seat >= 0 && n.seat < 7; n = n.children[0]) opens.push(raiseShare(n))
-  console.log(`${depth}bb: ${traversals} traversals, ${(file.byteLength / 1e6).toFixed(1)} MB, open %: ${opens.join(' ')}`)
+  const out = encodeSolution(nodes, off, strat, ev, reach)
+  writeFileSync(new URL(`../public/preflop/${depth}.bin`, import.meta.url), out)
+  console.log(`${depth}bb: ${traversals} traversals, ${(out.byteLength / 1e6).toFixed(1)} MB, open % ${opens()}`)
 }

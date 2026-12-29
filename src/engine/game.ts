@@ -11,6 +11,12 @@ export type Spec = {
   /** Effective stack behind. */
   stack: number
   tree: TreeConfig
+  /**
+   * Much faster, for averages over many flops: deals only some turns and rivers, spread over the ranks, and
+   * keeps 4 combos of each offsuit hand and pair, with every suit equally often, to stand for all of them.
+   * `must` is for replaying a hand: that turn and river are always dealt, and every combo stays.
+   */
+  sample?: { turns: number; rivers: number; seed: number; must?: number[] }
 }
 
 export type Hands = {
@@ -28,7 +34,8 @@ export type Hands = {
 type Perm = number[]
 /** maps[p][h] is the hand whose value h takes when suits are relabelled; null is identity. */
 export type Orbit = { card: number; perm: Perm; maps: [Uint16Array, Uint16Array] | null }
-export type Deal = { card: number; orbit: Orbit[]; group: Perm[] }
+/** `scale[p][h]` turns a sum over the dealt cards into the average that hand `h` sees. */
+export type Deal = { card: number; orbit: Orbit[]; group: Perm[]; scale: [Float32Array, Float32Array] }
 
 /** One concrete board: strategy storage for its street plus every next-card board. */
 export type Ctx = {
@@ -76,7 +83,8 @@ export class Game {
     this.root = buildTree(spec.board.length, spec.pot, spec.stack, spec.tree)
     this.#layout(this.root, spec.board.length)
     const key = [...spec.board].sort((a, b) => a - b).join()
-    this.rootGroup = ALL_PERMS.filter(
+    // A sample of combos does not look the same after swapping suits, so it cannot use the symmetry.
+    this.rootGroup = ALL_PERMS.slice(0, spec.sample ? 1 : undefined).filter(
       (p) => spec.board.map((c) => permute(c, p)).sort((a, b) => a - b).join() === key,
     )
   }
@@ -87,8 +95,14 @@ export class Game {
       const list: [number, number, number][] = []
       for (let a = 1; a < 52; a++)
         for (let b = 0; b < a; b++) {
-          const w = spec.ranges[p][classOf(a, b)]
+          let w = spec.ranges[p][classOf(a, b)]
           if (w <= 0 || spec.board.includes(a) || spec.board.includes(b)) continue
+          if (spec.sample && !spec.sample.must && (a & 3) !== (b & 3)) {
+            const step = (a - b) & 3
+            const pair = a >> 2 === b >> 2
+            if (step !== 1 && !(pair && step === 3)) continue
+            w *= pair ? 1.5 : 3
+          }
           index[p][a * 52 + b] = list.length
           list.push([a, b, w])
         }
@@ -123,7 +137,7 @@ export class Game {
   /** Next cards grouped by suit symmetry; only the first card of each orbit is solved. */
   deals(board: number[], group: Perm[]): Deal[] {
     const seen = new Set(board)
-    const out: Deal[] = []
+    const found: Omit<Deal, 'scale'>[] = []
     for (let card = 0; card < 52; card++) {
       if (seen.has(card)) continue
       const orbit: Orbit[] = []
@@ -133,9 +147,33 @@ export class Game {
         seen.add(image)
         orbit.push({ card: image, perm, maps: image === card ? null : this.#handMaps(invert(perm)) })
       }
-      out.push({ card, orbit, group: group.filter((p) => permute(card, p) === card) })
+      found.push({ card, orbit, group: group.filter((p) => permute(card, p) === card) })
     }
-    return out
+    const kept = this.#sample(found, board)
+    const dealt = new Uint8Array(52)
+    let total = 0
+    for (const d of kept) for (const o of d.orbit) total += dealt[o.card] = 1
+    const free = 52 - board.length
+    const scale = this.hands.map(({ n, c1, c2 }) => Float32Array.from({ length: n }, (_, h) =>
+      (free - 2) / (free - 4) / Math.max(1, total - dealt[c1[h]] - dealt[c2[h]]))) as Deal['scale']
+    return kept.map((d) => ({ ...d, scale }))
+  }
+
+  #sample<T extends { card: number }>(deals: T[], board: number[]): T[] {
+    const { sample } = this.spec
+    const count = sample ? (board.length === 3 ? sample.turns : sample.rivers) : Infinity
+    if (count >= deals.length) return deals
+    let x = board.reduce((s, c) => Math.imul(s ^ c, 16777619), sample!.seed + 2166136261)
+    const random = () => (x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 4294967296
+    // Suits in random order within each rank, then every k-th card, so ranks and suits both stay balanced.
+    const order = deals.map((d) => ({ d, key: (d.card >> 2) + random() })).sort((a, b) => a.key - b.key)
+    const start = random()
+    const picks = Array.from({ length: count }, (_, i) => order[Math.floor(((i + start) * deals.length) / count)].d)
+    const must = sample!.must ?? []
+    const at = board.slice(3).every((c, i) => c === must[i]) ? order.findIndex(({ d }) => d.card === must[board.length - 3]) : -1
+    // Takes the place of the pick closest in rank.
+    if (at >= 0 && !picks.includes(order[at].d)) picks[Math.floor((at * count) / deals.length)] = order[at].d
+    return picks
   }
 
   #handMaps(perm: Perm): [Uint16Array, Uint16Array] {

@@ -25,7 +25,6 @@ export class Bank {
 
   run(task: BankTask): Float32Array | View {
     const { game, walker } = this
-    const boardCards = game.spec.board.length
     if (task.type === 'view') {
       const { ctx } = this.ctxs.find((c) => c.deal.card === task.card)!
       return walker.view(game.lines[task.line].children[0], ctx, walker.blocked(task.card, task.reach), task.path)
@@ -35,7 +34,7 @@ export class Bank {
     const m = game.hands[1 - p].n
     if (task.type === 'equity') {
       const out = new Float32Array(n)
-      for (const d of this.ctxs) walker.equityInto(d, boardCards, p, reach, out)
+      for (const d of this.ctxs) walker.equityInto(d, p, reach, out)
       return out
     }
     walker.iteration = task.iteration
@@ -44,7 +43,7 @@ export class Bank {
       const r = reach.subarray(i * m, (i + 1) * m)
       if (!r.some((x) => x > 0)) return
       const o = out.subarray(i * n, (i + 1) * n)
-      for (const d of this.ctxs) walker.dealInto(line, d, boardCards, p, r, o, task.mode)
+      for (const d of this.ctxs) walker.dealInto(line, d, p, r, o, task.mode)
     })
     return out
   }

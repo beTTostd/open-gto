@@ -81,7 +81,7 @@ export class Walker {
         out.set(this.remote.subarray(node.line * n, (node.line + 1) * n))
       } else {
         out.fill(0)
-        for (const d of ctx.deals) this.dealInto(node, d, ctx.board.length, p, reach, out, mode)
+        for (const d of ctx.deals) this.dealInto(node, d, p, reach, out, mode)
       }
     } else if (node.player === p) this.#own(node, ctx, p, reach, out, mode)
     else this.#opponent(node, ctx, p, reach, out, mode)
@@ -159,15 +159,14 @@ export class Walker {
 
   /** Adds one dealt card (and its suit-symmetric twins) to a chance node's value. */
   dealInto(
-    node: Node, { deal, ctx }: Ctx['deals'][number], boardCards: number,
-    p: number, reach: Float32Array, out: Float32Array, mode: Mode,
+    node: Node, { deal, ctx }: Ctx['deals'][number], p: number, reach: Float32Array, out: Float32Array, mode: Mode,
   ) {
     const mark = this.#sp
     const next = this.#alloc()
     const value = this.#alloc()
     this.#block(1 - p, deal.card, reach, next)
     this.walk(node.children[0], ctx, p, next, value, mode)
-    this.#spread(deal, boardCards, p, value, out)
+    this.#spread(deal, p, value, out)
     this.#sp = mark
   }
 
@@ -176,15 +175,15 @@ export class Walker {
     for (const h of this.game.hands[q].withCard[card]) next[h] = 0
   }
 
-  #spread(deal: Ctx['deals'][number]['deal'], boardCards: number, p: number, value: Float32Array, out: Float32Array) {
+  #spread(deal: Ctx['deals'][number]['deal'], p: number, value: Float32Array, out: Float32Array) {
     const n = this.game.hands[p].n
-    const scale = 1 / (48 - boardCards)
+    const scale = deal.scale[p]
     for (const h of this.game.hands[p].withCard[deal.card]) value[h] = 0
     for (const { maps } of deal.orbit) {
       if (maps) {
         const map = maps[p]
-        for (let h = 0; h < n; h++) out[h] += value[map[h]] * scale
-      } else for (let h = 0; h < n; h++) out[h] += value[h] * scale
+        for (let h = 0; h < n; h++) out[h] += value[map[h]] * scale[h]
+      } else for (let h = 0; h < n; h++) out[h] += value[h] * scale[h]
     }
   }
 
@@ -265,16 +264,16 @@ export class Walker {
   equity(ctx: Ctx, p: number, reach: Float32Array, out: Float32Array) {
     if (ctx.board.length === 5) return this.#showdown(ctx, p, reach, out, 0.5, 0.5)
     out.fill(0)
-    for (const d of ctx.deals) this.equityInto(d, ctx.board.length, p, reach, out)
+    for (const d of ctx.deals) this.equityInto(d, p, reach, out)
   }
 
-  equityInto({ deal, ctx }: Ctx['deals'][number], boardCards: number, p: number, reach: Float32Array, out: Float32Array) {
+  equityInto({ deal, ctx }: Ctx['deals'][number], p: number, reach: Float32Array, out: Float32Array) {
     const mark = this.#sp
     const next = this.#alloc()
     const value = this.#alloc()
     this.#block(1 - p, deal.card, reach, next)
     this.equity(ctx, p, next, value)
-    this.#spread(deal, boardCards, p, value, out)
+    this.#spread(deal, p, value, out)
     this.#sp = mark
   }
 

@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { classCombos, className, classOf } from '../src/engine/cards.ts'
+import { classCombos, className, classOf, parseCards } from '../src/engine/cards.ts'
+import { ways } from '../scripts/realize.ts'
+import { FLOPS } from '../src/engine/flops.ts'
 import { DEPTHS, type PreNode, type PreSolution, SEATS, buildPreflop, decodeSolution } from '../src/engine/preflop.ts'
 
 const read = (path: string) => {
   const b = readFileSync(new URL(path, import.meta.url))
   return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer
 }
-const equity = Float64Array.from(new Uint16Array(read('../scripts/equity169.bin')), (v) => v / 65535)
+const equity = Float64Array.from(new Uint16Array(read('../public/equity169.bin')), (v) => v / 65535)
 const load = (depth: number) => decodeSolution(depth, read(`../public/preflop/${depth}.bin`))
 
 const take = (n: PreNode, type: string) => {
@@ -54,6 +56,28 @@ for (const depth of DEPTHS) {
     const fold = (name: number) => f[name]
     assert.ok(fold(0) < 0.01, 'UTG não folda AA')
     assert.ok(fold(classOf(4 * 5, 1)) > 0.99, 'UTG folda 72o')
+  })
+}
+
+for (const depth of DEPTHS.filter((d) => d >= 30)) {
+  test(`${depth} bb: BB defende muito contra o BTN, mas folda as piores mãos`, () => {
+    const s = load(depth)
+    const bb = take(take(foldTo(s, 5), 'raise'), 'fold')
+    assert.equal(bb.seat, 7)
+    const folds = share(s, bb, ['fold'])
+    assert.ok(folds > 0.03 && folds < 0.3, `BB folda ${folds}`)
+    const f = s.freq(bb)!.subarray(bb.actions.findIndex((a) => a.type === 'fold') * 169)
+    assert.ok(f[classOf(...(parseCards('7c2d') as [number, number]))] > 0.9, 'BB folda 72o')
+    assert.ok(f[classOf(...(parseCards('7c6c') as [number, number]))] < 0.05, 'BB defende 76s')
+  })
+
+  test(`${depth} bb: BTN não paga o raise do CO com lixo`, () => {
+    const s = load(depth)
+    const btn = take(foldTo(s, 4), 'raise')
+    assert.equal(btn.seat, 5)
+    const f = s.freq(btn)!.subarray(btn.actions.findIndex((a) => a.type === 'fold') * 169)
+    for (const hand of ['3c2c', '5c2c', '6c3c', '7c2d', '9c5d'])
+      assert.ok(f[classOf(...(parseCards(hand) as [number, number]))] > 0.9, `BTN folda ${hand}`)
   })
 }
 
@@ -132,3 +156,18 @@ for (const depth of [10, 15, 20]) {
     assert.ok(off < 0.06, `EV salvo erra ${off} bb`)
   })
 }
+
+test('flops da medição: cada par flopa trinca na proporção certa', () => {
+  // A pair blocks half the flops that help it, so flops must be weighed by the ways the hand can still be held.
+  for (let rank = 0; rank < 13; rank++) {
+    const pair = classOf(rank * 4 + 1, rank * 4)
+    let sets = 0
+    let all = 0
+    for (const board of FLOPS) {
+      const w = ways(board, pair)
+      all += w
+      if (board.some((c) => c >> 2 === rank)) sets += w
+    }
+    assert.ok(Math.abs(sets / all - 0.1176) < 0.025, `${className(pair)}: trinca em ${((sets / all) * 100).toFixed(1)}%`)
+  }
+})
