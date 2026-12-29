@@ -2,6 +2,8 @@
 
 Estudo de poker de torneio (Texas Hold'em, 8 jogadores) no navegador: ranges pré-flop, solver pós-flop e treino. Sem conta, sem servidor e sem limite de uso.
 
+![Pré-flop: tabela de mãos do BTN contra o raise do CO, com a mesa e as frequências de cada ação](docs/pre-flop.png)
+
 ```bash
 npm install
 npm run dev
@@ -16,6 +18,18 @@ npm run dev
 - **Treino**: responda decisões e veja quanto cada erro custa. O placar fica salvo no navegador.
 
 A tecla espaço dá fold em qualquer aba.
+
+![Pós-flop: river resolvido, com a estratégia do BB e o detalhe de cada combo](docs/pos-flop.png)
+
+![Treino: decisão respondida, com a frequência e o EV de cada ação](docs/treino.png)
+
+Funciona também no celular:
+
+<p>
+  <img src="docs/celular-pre-flop.png" width="32%" alt="Pré-flop no celular">
+  <img src="docs/celular-pos-flop.png" width="32%" alt="Pós-flop no celular">
+  <img src="docs/celular-treino.png" width="32%" alt="Treino no celular">
+</p>
 
 ## O que é exato e o que é aproximado
 
