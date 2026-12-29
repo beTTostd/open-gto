@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { className, classOf } from '../engine/cards.ts'
 import type { Spec } from '../engine/game.ts'
+import { totals } from '../engine/totals.ts'
 import type { Step, View } from '../engine/walker.ts'
 import { ActionTotals, Strip, type StripStep } from './Actions.tsx'
 import { Card, Deck } from './Cards.tsx'
+import { FlopReport, type ReportSetup } from './FlopReport.tsx'
 import { type Cell, Matrix } from './Matrix.tsx'
 import type { FlopSetup } from './Preflop.tsx'
 import { DEFAULT_SETUP, SpotForm } from './SpotForm.tsx'
@@ -15,7 +17,12 @@ type Show = 'freq' | 'ev' | 'equity'
 export function Postflop({ setup, session, onSession }: {
   setup: FlopSetup | null; session: Session | null; onSession: (s: Session | null) => void
 }) {
+  const [report, setReport] = useState<ReportSetup | null>(null)
+  // A flop opens at the top; closing it returns to the same place in the report.
+  const reportTop = useRef(0)
+  useLayoutEffect(() => { scrollTo(0, session ? 0 : reportTop.current) }, [!session])
   const solve = (spec: Spec, names: [string, string], target: number) => {
+    reportTop.current = report ? scrollY : 0
     const s = new Session(spec, names, target)
     onSession(s)
     void s.run()
@@ -23,8 +30,13 @@ export function Postflop({ setup, session, onSession }: {
   // The form stays mounted so "Montar outro spot" returns to what was typed.
   return (
     <>
-      <main hidden={!!session}><SpotForm initial={setup ?? DEFAULT_SETUP} onSolve={solve} /></main>
-      {session && <Browser session={session} onEdit={() => onSession(null)} />}
+      <main hidden={!!(session || report)}><SpotForm initial={setup ?? DEFAULT_SETUP} onSolve={solve} onCompare={(r) => { setReport(r); scrollTo(0, 0) }} /></main>
+      {report && (
+        <div hidden={!!session}>
+          <FlopReport setup={report} onEdit={() => setReport(null)} onOpen={(board) => solve({ ...report.spec, board }, report.names, 0.01)} />
+        </div>
+      )}
+      {session && <Browser session={session} editLabel={report ? 'Voltar ao relatório' : 'Montar outro spot'} onEdit={() => onSession(null)} />}
     </>
   )
 }
@@ -41,7 +53,7 @@ function useView(session: Session, path: Step[], version: number) {
   return state?.path === path ? state.view : null
 }
 
-function Browser({ session, onEdit }: { session: Session; onEdit: () => void }) {
+function Browser({ session, editLabel, onEdit }: { session: Session; editLabel: string; onEdit: () => void }) {
   const state = useSyncExternalStore(session.subscribe, session.snapshot)
   const [path, setPath] = useState<Step[]>([])
   const [side, setSide] = useState<number | null>(null)
@@ -67,27 +79,7 @@ function Browser({ session, onEdit }: { session: Session; onEdit: () => void }) 
 
   const summary = useMemo(() => {
     if (!view) return null
-    const reach = view.reach[player]
-    const actions = acting ? node.actions.length : 0
-    const sum = (list: Iterable<number>) => {
-      let mass = 0
-      let value = 0
-      let equity = 0
-      const freq = new Array<number>(actions).fill(0)
-      const evs = new Array<number>(actions).fill(0)
-      for (const h of list) {
-        const r = reach[h]
-        mass += r
-        value += r * view.ev[player][h]
-        equity += r * view.equity[player][h]
-        for (let a = 0; a < actions; a++) {
-          freq[a] += r * view.freq[a * hands.n + h]
-          evs[a] += r * view.actionEv[a * hands.n + h]
-        }
-      }
-      const by = mass || 1
-      return { mass, ev: value / by, equity: equity / by, freq: freq.map((f) => f / by), evs: evs.map((e) => e / by) }
-    }
+    const sum = (list: Iterable<number>) => totals(view, player, list, acting ? node.actions.length : 0)
     const classes = byClass.map(sum)
     const fullest = Math.max(1e-9, ...classes.map((c, i) => c.mass / (byClass[i].length || 1)))
     return { all: sum(Array(hands.n).keys()), classes, fullest }
@@ -136,7 +128,7 @@ function Browser({ session, onEdit }: { session: Session; onEdit: () => void }) 
           <div className="board">{board.map((c) => <Card key={c} card={c} large />)}</div>
           <p className="pot">Pote <b>{bb(pot)}</b></p>
           <Progress session={session} />
-          <button type="button" className="ghost" onClick={onEdit}>Montar outro spot</button>
+          <button type="button" className="ghost" onClick={onEdit}>{editLabel}</button>
         </div>
         <Strip steps={steps} />
       </section>

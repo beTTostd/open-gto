@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { classCombos, className } from '../engine/cards.ts'
 import { DEPTHS, type PreNode, SEATS, postflopOrder } from '../engine/preflop.ts'
 import type { Range } from '../engine/range.ts'
-import { ActionTotals, Strip, type StripStep } from './Actions.tsx'
+import { ActionTotals, FoldTo, Strip, type StripStep } from './Actions.tsx'
 import { type Cell, Matrix } from './Matrix.tsx'
 import { PreflopTable } from './Table.tsx'
 import { actionColor, bb, count, ev } from './format.ts'
@@ -92,14 +92,7 @@ export function Preflop({ onFlop }: { onFlop: (setup: FlopSetup) => void }) {
           ))}
         </fieldset>
         <Strip steps={steps}>
-          {ahead.length > 0 && (
-            <li className="ahead" role="group" aria-labelledby="fold-to">
-              <div className="who"><span id="fold-to">Todos dão fold até</span></div>
-              <div className="jumps">
-                {ahead.map((s) => <button key={s.seat} type="button" onClick={() => setPath(s.path)}>{SEATS[s.seat]}</button>)}
-              </div>
-            </li>
-          )}
+          <FoldTo seats={ahead.map((s) => ({ name: SEATS[s.seat], onGo: () => setPath(s.path) }))} />
         </Strip>
       </section>
       <main className="study">
@@ -149,9 +142,9 @@ export function Preflop({ onFlop }: { onFlop: (setup: FlopSetup) => void }) {
             <PreflopTable node={node} depth={depth} bottom={BTN} />
             <div className="notes">
               <p className="hint">EV em relação ao fold, em fichas, sem ICM. Ante de 1 bb no total.</p>
-              {depth >= 30 && (
+              {depth > 10 && (
                 <p className="hint">
-                  Neste stack o valor do pós-flop é estimado. Diferenças de EV abaixo de 0,3 bb são incertas, e os ranges de BTN e BB provavelmente saem largos demais.
+                  Neste stack o valor do pós-flop é estimado. Trate diferenças de EV abaixo de 0,2 bb como empate: as mãos da borda do range podem entrar ou sair.
                 </p>
               )}
             </div>

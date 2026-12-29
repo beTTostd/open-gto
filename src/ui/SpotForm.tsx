@@ -4,6 +4,7 @@ import { Game, type Spec } from '../engine/game.ts'
 import { type Range, formatRange, parseRange } from '../engine/range.ts'
 import { Card, Deck } from './Cards.tsx'
 import { Matrix } from './Matrix.tsx'
+import type { ReportSetup } from './FlopReport.tsx'
 import type { FlopSetup } from './Preflop.tsx'
 import { count } from './format.ts'
 
@@ -17,7 +18,7 @@ const ACCURACY = [
   { label: 'Fina, 0,5% do pote', value: 0.005 },
 ]
 /** Past this the browser tab is likely to be killed. */
-const MAX_BYTES = 6e9
+export const MAX_BYTES = 6e9
 
 export const DEFAULT_SETUP: FlopSetup = {
   names: ['BB', 'BTN'], pot: 6.1, stack: 97.7,
@@ -82,7 +83,9 @@ function RangeField({ name, range, onChange }: { name: string; range: Range; onC
   )
 }
 
-export function SpotForm({ initial, onSolve }: { initial: FlopSetup; onSolve: (spec: Spec, names: [string, string], target: number) => void }) {
+export function SpotForm({ initial, onSolve, onCompare }: {
+  initial: FlopSetup; onSolve: (spec: Spec, names: [string, string], target: number) => void; onCompare: (r: ReportSetup) => void
+}) {
   const [board, setBoard] = useState<number[]>([])
   const [ranges, setRanges] = useState(initial.ranges)
   const [pot, setPot] = useState(String(Math.round(initial.pot * 100) / 100).replace('.', ','))
@@ -91,18 +94,21 @@ export function SpotForm({ initial, onSolve }: { initial: FlopSetup; onSolve: (s
   const [donk, setDonk] = useState(false)
   const [target, setTarget] = useState(0.01)
 
-  const { spec, error, bytes } = useMemo(() => {
+  const [size, setSize] = useState(24)
+
+  const { base, spec, error, bytes } = useMemo(() => {
     try {
-      if (board.length < 3) return { error: '', bytes: 0 }
       const street = (bet: string, raise: string) => ({ bet: parseSizes(bet), raise: parseSizes(raise) })
-      const spec: Spec = {
-        board, ranges, pot: parseChips(pot, 'O pote'), stack: parseChips(stack, 'O stack'),
+      const base = {
+        ranges, pot: parseChips(pot, 'O pote'), stack: parseChips(stack, 'O stack'),
         tree: {
           flop: street(sizes.flop, sizes.raise), turn: street(sizes.turn, sizes.raise),
           river: street(sizes.river, sizes.riverRaise), donk, maxRaises: 1,
         },
       }
-      return { spec, error: '', bytes: new Game(spec).memory() }
+      if (board.length < 3) return { base, error: '', bytes: 0 }
+      const spec: Spec = { ...base, board }
+      return { base, spec, error: '', bytes: new Game(spec).memory() }
     } catch (e) {
       return { error: (e as Error).message, bytes: 0 }
     }
@@ -163,6 +169,12 @@ export function SpotForm({ initial, onSolve }: { initial: FlopSetup; onSolve: (s
         <p className="hint">
           {board.length < 3 ? 'Falta escolher o board.' : spec && !tooBig ? `Vai usar cerca de ${bytes < 1e9 ? `${count(Math.max(1, bytes / 1e6))} MB` : `${(bytes / 1e9).toFixed(1).replace('.', ',')} GB`} de memória. O cálculo roda no seu computador.` : ''}
         </p>
+        <div className="compare">
+          <label>Ou compare vários flops de uma vez
+            <select value={size} onChange={(e) => setSize(Number(e.target.value))}>{[12, 24, 48, 96].map((n) => <option key={n} value={n}>{n} flops</option>)}</select>
+          </label>
+          <button type="button" className="primary" disabled={!base} onClick={() => base && onCompare({ spec: base, names: initial.names, size })}>Comparar</button>
+        </div>
       </fieldset>
 
       <div className="ranges">

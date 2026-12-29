@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { Suit } from './ui/Cards.tsx'
+import { Hands } from './ui/Hands.tsx'
+import { Icm, type IcmSetup } from './ui/Icm.tsx'
 import { Postflop } from './ui/Postflop.tsx'
 import { type FlopSetup, Preflop } from './ui/Preflop.tsx'
 import { Trainer } from './ui/Trainer.tsx'
-import type { Session } from './ui/session.ts'
+import { Session } from './ui/session.ts'
 
-const TABS = { pre: 'Pré-flop', post: 'Pós-flop', train: 'Treino' }
+const TABS = { pre: 'Pré-flop', post: 'Pós-flop', train: 'Treino', hands: 'Mãos', icm: 'ICM' }
 type Tab = keyof typeof TABS
 
 /** The control reached by keyboard, if any. Noted on focus because any key press makes a clicked button `:focus-visible` too. */
@@ -29,6 +31,7 @@ export function App() {
   const [setup, setSetup] = useState<FlopSetup | null>(null)
   const [setups, setSetups] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
+  const [icm, setIcm] = useState<{ setup: IcmSetup | null; id: number }>({ setup: null, id: 0 })
   useEffect(() => {
     addEventListener('focusin', noteFocus)
     addEventListener('keydown', foldOnSpace)
@@ -37,6 +40,7 @@ export function App() {
       removeEventListener('keydown', foldOnSpace)
     }
   }, [])
+  useLayoutEffect(() => { scrollTo(0, 0) }, [tab])
   const replace = (next: Session | null) => {
     session?.close()
     setSession(next)
@@ -59,6 +63,18 @@ export function App() {
         <Postflop key={setups} setup={setup} session={session} onSession={replace} />
       </div>
       {tab === 'train' && <Trainer session={session} onPostflop={() => setTab('post')} />}
+      <div hidden={tab !== 'hands'}>
+        <Hands
+          onFlop={({ spec, names }) => {
+            const s = new Session(spec, names, 0.01)
+            replace(s)
+            void s.run()
+            setTab('post')
+          }}
+          onIcm={(setup) => { setIcm({ setup, id: icm.id + 1 }); setTab('icm') }}
+        />
+      </div>
+      <div hidden={tab !== 'icm'}><Icm key={icm.id} setup={icm.setup} /></div>
     </>
   )
 }
